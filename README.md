@@ -1,6 +1,6 @@
 # Codex Remote GitHub 发布目录
 
-把整个 `github/` 目录上传到仓库根目录即可。安装脚本不会安装 web 调试页面。
+把 `github/` 目录里的文件上传到 `codex-remote-install` 仓库根目录（当前线上已是这个结构）。安装脚本不会安装 web 调试页面。
 
 包含：
 
@@ -11,17 +11,17 @@
 
 ## 发布前修改
 
-`install.sh` 顶部：
+`install.sh` 已配置：
 
 ```bash
-REPO_OWNER="${CODEX_REMOTE_OWNER:-YOUR_GITHUB_USER}"
-REPO_NAME="${CODEX_REMOTE_REPO:-codex-remote}"
+REPO_OWNER="zhuyongqing"
+REPO_NAME="codex-remote-install"
 ```
 
-推送到 `github.com/<owner>/codex-remote` 后，安装命令为：
+安装命令为：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/<owner>/codex-remote/main/github/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/zhuyongqing/codex-remote-install/main/install.sh | bash
 ```
 
 同时把 iOS 的 `CodexRemote/Services/AppConfig.swift` 改成同一个地址。

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Change these two values after pushing this repository to GitHub.
-REPO_OWNER="${CODEX_REMOTE_OWNER:-YOUR_GITHUB_USER}"
-REPO_NAME="${CODEX_REMOTE_REPO:-codex-remote}"
+REPO_OWNER="${CODEX_REMOTE_OWNER:-zhuyongqing}"
+REPO_NAME="${CODEX_REMOTE_REPO:-codex-remote-install}"
 REPO_BRANCH="${CODEX_REMOTE_BRANCH:-main}"
-REPO_PATH="${CODEX_REMOTE_PATH:-github}"
-RAW_BASE="${CODEX_REMOTE_RAW:-https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}/${REPO_PATH}}"
+REPO_PATH="${CODEX_REMOTE_PATH:-}"
+DEFAULT_BASE="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}"
+if [[ -n "$REPO_PATH" ]]; then
+  DEFAULT_BASE="${DEFAULT_BASE}/${REPO_PATH}"
+fi
+RAW_BASE="${CODEX_REMOTE_RAW:-$DEFAULT_BASE}"
 
 PORT="${CODEX_REMOTE_PORT:-8787}"
 HOST="${CODEX_REMOTE_HOST:-0.0.0.0}"
@@ -14,16 +17,6 @@ INSTALL_DIR="${CODEX_REMOTE_HOME:-$HOME/Library/Application Support/CodexRemote}
 LOG_DIR="$HOME/Library/Logs/CodexRemote"
 LABEL="com.codexremote.bridge"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-
-if [[ "$RAW_BASE" == *"YOUR_GITHUB_USER"* ]]; then
-  cat >&2 <<'EOF'
-请先把 install.sh 顶部的 REPO_OWNER/REPO_NAME 改成你的 GitHub 仓库，
-或者运行时显式传入：
-
-  CODEX_REMOTE_RAW=https://raw.githubusercontent.com/<owner>/<repo>/main/github bash install.sh
-EOF
-  exit 1
-fi
 
 PYTHON="$(command -v python3 || true)"
 if [[ -z "$PYTHON" ]]; then
