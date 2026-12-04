@@ -61,22 +61,31 @@ if [[ -z "$PYTHON" ]]; then
   exit 1
 fi
 
+tailscale_usable() {
+  local bin="$1"
+  [[ -n "$bin" && -x "$bin" ]] || return 1
+  # 卸载 Tailscale App 后，/usr/local/bin/tailscale 之类的包装脚本可能残留，
+  # 文件仍然可执行但实际指向已删除的 App。必须真正执行一次才能确认可用。
+  "$bin" version >/dev/null 2>&1
+}
+
 find_tailscale() {
+  local candidate
   if [[ -n "${CODEX_REMOTE_TAILSCALE:-}" ]]; then
-    if [[ -x "$CODEX_REMOTE_TAILSCALE" ]]; then
+    if tailscale_usable "$CODEX_REMOTE_TAILSCALE"; then
       printf '%s\n' "$CODEX_REMOTE_TAILSCALE"
       return 0
     fi
+    echo "无法执行 CODEX_REMOTE_TAILSCALE=$CODEX_REMOTE_TAILSCALE" >&2
     return 1
   fi
 
-  local candidate
   for candidate in \
     "$(command -v tailscale 2>/dev/null || true)" \
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale" \
     "/opt/homebrew/bin/tailscale" \
     "/usr/local/bin/tailscale"; do
-    if [[ -n "$candidate" && -x "$candidate" ]]; then
+    if tailscale_usable "$candidate"; then
       printf '%s\n' "$candidate"
       return 0
     fi
@@ -104,15 +113,21 @@ install_tailscale() {
     return 1
   fi
 
+  local stale
+  stale="$(command -v tailscale 2>/dev/null || true)"
+  if [[ -n "$stale" && -x "$stale" ]]; then
+    echo "提示: $stale 存在但无法运行，可能指向已卸载的 Tailscale.app，将重新安装。" >&2
+  fi
+
   local brew
   brew="$(find_brew || true)"
   if [[ -z "$brew" ]]; then
-    echo "未找到 Tailscale CLI，也没有 Homebrew 可用于自动安装。" >&2
+    echo "未找到可用的 Tailscale，也没有 Homebrew 可用于自动安装。" >&2
     echo "请从 https://tailscale.com/download/mac 安装 Tailscale，然后重试。" >&2
     return 1
   fi
 
-  echo "==> 未找到 Tailscale，使用 Homebrew 安装 Tailscale App" >&2
+  echo "==> 未找到可用的 Tailscale，使用 Homebrew 安装 Tailscale App" >&2
   "$brew" install --cask tailscale-app || return 1
 
   if [[ -d "/Applications/Tailscale.app" ]] && command -v open >/dev/null 2>&1; then
