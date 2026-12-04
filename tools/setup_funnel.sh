@@ -55,6 +55,34 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
+RERUN_CMD="bash \"$SELF\" $COMMAND --port $PORT"
+if [[ "$HTTPS_PORT" != "443" ]]; then
+  RERUN_CMD="$RERUN_CMD --https-port $HTTPS_PORT"
+fi
+TAILSCALE_DOWNLOAD_URL="https://tailscale.com/download/mac"
+
+print_login_help() {
+  cat >&2 <<EOF
+
+安装完成后请：
+  1. 打开 Tailscale 并登录
+  2. 重新运行命令：
+     $RERUN_CMD
+EOF
+}
+
+print_manual_install_help() {
+  cat >&2 <<EOF
+
+也可以手动下载安装 Tailscale：
+  下载地址: $TAILSCALE_DOWNLOAD_URL
+  或命令:   brew install --cask tailscale-app
+EOF
+  print_login_help
+}
+
 PYTHON="${PYTHON:-$(command -v python3 || true)}"
 if [[ -z "$PYTHON" ]]; then
   echo "没有找到 python3。" >&2
@@ -109,7 +137,8 @@ find_brew() {
 
 install_tailscale() {
   if [[ "$INSTALL_TAILSCALE" -ne 1 ]]; then
-    echo "未找到 Tailscale CLI，且 CODEX_REMOTE_INSTALL_TAILSCALE=0。" >&2
+    echo "未找到可用的 Tailscale CLI，且 CODEX_REMOTE_INSTALL_TAILSCALE=0。" >&2
+    print_manual_install_help
     return 1
   fi
 
@@ -123,17 +152,23 @@ install_tailscale() {
   brew="$(find_brew || true)"
   if [[ -z "$brew" ]]; then
     echo "未找到可用的 Tailscale，也没有 Homebrew 可用于自动安装。" >&2
-    echo "请从 https://tailscale.com/download/mac 安装 Tailscale，然后重试。" >&2
+    print_manual_install_help
     return 1
   fi
 
-  echo "==> 未找到可用的 Tailscale，使用 Homebrew 安装 Tailscale App" >&2
-  "$brew" install --cask tailscale-app || return 1
+  echo "==> 未找到可用的 Tailscale，使用 Homebrew 自动安装 Tailscale App" >&2
+  if ! "$brew" install --cask tailscale-app; then
+    echo "Homebrew 安装失败。" >&2
+    print_manual_install_help
+    return 1
+  fi
 
   if [[ -d "/Applications/Tailscale.app" ]] && command -v open >/dev/null 2>&1; then
     open -a Tailscale >/dev/null 2>&1 || true
     sleep 2
   fi
+
+  print_login_help
   return 0
 }
 
@@ -144,6 +179,7 @@ if [[ -z "$TS" ]]; then
 fi
 if [[ -z "$TS" ]]; then
   echo "Tailscale 安装后仍未找到 CLI，请重新打开终端后重试。" >&2
+  print_login_help
   exit 1
 fi
 
@@ -190,7 +226,10 @@ ensure_running() {
   "$TS" up --timeout=20s >&2 || true
   read_status
   if [[ "$(json_field BackendState)" != "Running" ]]; then
-    echo "Tailscale 仍未连接。请先打开 Tailscale 并登录，然后重试。" >&2
+    echo "Tailscale 仍未连接。" >&2
+    echo "请打开 Tailscale 并登录，然后重新运行命令：" >&2
+    echo "  $RERUN_CMD" >&2
+    echo "如果还没有安装 Tailscale: $TAILSCALE_DOWNLOAD_URL" >&2
     return 1
   fi
 }
