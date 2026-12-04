@@ -269,6 +269,10 @@ def norm_item(item, out_cap=2500):
                 "id": iid}
     if ty == "plan":
         return {"kind": "plan", "text": text_of(item) or json.dumps(item, ensure_ascii=False)[:500], "id": iid}
+    if ty == "imageView":
+        path = item.get("path") or ""
+        return {"kind": "tool", "name": "imageView", "text": "", "id": iid,
+                "images": [path] if path else []}
     if ty in ("customToolCall", "custom_tool_call", "toolCall", "tool_call", "mcpToolCall", "webSearch"):
         name = item.get("name") or item.get("tool") or ty
         q = item.get("query") or item.get("input") or item.get("text") or ""
@@ -682,6 +686,33 @@ class Bridge:
             return False
         return _session_task_active(path, mtime)
 
+    def image_allowed(self, path):
+        """只允许读取 Codex 目录、项目根目录或已知会话 cwd 下的图片。"""
+        roots = [str(CODEX_HOME)]
+        try:
+            state = self._state()
+            for project in (state.get("local-projects") or {}).values():
+                roots.extend(project.get("rootPaths") or [])
+        except Exception:
+            pass
+        try:
+            for thread in self._threads_cached():
+                cwd = thread.get("cwd")
+                if cwd:
+                    roots.append(cwd)
+        except Exception:
+            pass
+
+        real = os.path.realpath(os.path.expanduser(path))
+        for root in roots:
+            try:
+                root_real = os.path.realpath(os.path.expanduser(root))
+            except Exception:
+                continue
+            if real == root_real or real.startswith(root_real.rstrip(os.sep) + os.sep):
+                return True
+        return False
+
     def projects(self, rows=None):
         st = self._state()
         lp = st.get("local-projects") or {}
@@ -1006,6 +1037,42 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _image(self, raw_path):
+        if not raw_path:
+            return self._err("path 不能为空", 400)
+        path = os.path.realpath(os.path.expanduser(raw_path))
+        if not BRIDGE.image_allowed(path):
+            return self._err("不允许访问该路径", 403)
+
+        types = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+            ".heic": "image/heic",
+            ".bmp": "image/bmp",
+            ".tiff": "image/tiff",
+            ".tif": "image/tiff",
+        }
+        ctype = types.get(os.path.splitext(path)[1].lower())
+        if not ctype:
+            return self._err("不支持的图片类型", 415)
+        try:
+            if os.path.getsize(path) > 20 * 1024 * 1024:
+                return self._err("图片过大", 413)
+            data = Path(path).read_bytes()
+        except OSError:
+            return self._err("图片不存在", 404)
+
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, max-age=60")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
     # ---- 路由 ----
     def do_GET(self):
         if not self._check_auth():
@@ -1024,6 +1091,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(BRIDGE.home(refresh=refresh))
             if path == "/api/models":
                 return self._json({"data": BRIDGE.models()})
+            if path == "/api/image":
+                return self._image((qs.get("path") or [""])[0])
             if path == "/api/projects":
                 return self._json(BRIDGE.projects())
             if path == "/api/workspaces":
