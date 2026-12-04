@@ -26,13 +26,15 @@ import json
 import os
 import queue
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 
 WEB_DIR = Path(__file__).parent / "web"
 FORKS_FILE = Path(__file__).parent / "forks.json"
@@ -282,6 +284,44 @@ def norm_item(item, out_cap=2500):
             "images": images_of(item)}
 
 
+# 桌面端会话在 stdio 模式下始终是 notLoaded，只能从 session jsonl 的
+# 生命周期事件推断是否正在运行：最后一条 task_started 之后没有 task_complete /
+# turn_aborted。按 (path, mtime) 缓存，文件没变就不重复读。
+@lru_cache(maxsize=512)
+def _session_task_active(path, mtime):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 131072))
+            chunk = f.read()
+    except OSError:
+        return False
+
+    for line in reversed(chunk.decode("utf-8", "replace").splitlines()):
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get("type") != "event_msg":
+            continue
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        kind = payload.get("type")
+        if kind == "task_started":
+            return True
+        if kind in ("task_complete", "turn_aborted"):
+            return False
+
+    # 极长的输出可能把 task_started 挤出尾部窗口；文件仍在快速写入时按活跃处理。
+    return (time.time() - mtime) < 20
+
+
+ACTIVE_STATUSES = {"active", "running", "inprogress", "in_progress"}
+ACTIVE_FILE_LOOKBACK = 1800.0
+
+
 class Bridge:
     def __init__(self, codex, mode="auto"):
         self.hub = Hub()
@@ -291,7 +331,7 @@ class Bridge:
         self.codex = codex
         self.pending_approvals = {}
         self._state_cache = None
-        self._state_mtime = None
+        self._state_sig = None
         self.forks = self._load_forks()
 
         # 会话列表缓存：thread/list 的耗时跟 limit 成正比，必须缓存复用
@@ -301,6 +341,9 @@ class Bridge:
         self._refreshing = False
         self.TTL = 15.0
         self.THREAD_LIMIT = 80
+        self._models_cache = None
+        self._models_at = 0.0
+        self._models_lock = threading.Lock()
 
         self._boot(mode)
         threading.Thread(target=self._refresh_threads, daemon=True).start()
@@ -431,6 +474,10 @@ class Bridge:
             st = p.get("status") or {}
             self.hub.publish({"t": "status", "threadId": p.get("threadId"),
                               "status": st.get("type") if isinstance(st, dict) else st})
+        elif method == "thread/settings/updated":
+            settings = p.get("threadSettings") or {}
+            self.hub.publish({"t": "model", "threadId": p.get("threadId"),
+                              "model": settings.get("model")})
         elif method in ("error", "warning", "configWarning"):
             self.hub.publish({"t": "notice", "level": method,
                               "message": p.get("message") or p.get("summary") or json.dumps(p, ensure_ascii=False)[:300]})
@@ -463,21 +510,134 @@ class Bridge:
 
     # ---- 业务 ----
     def _state(self):
-        """桌面端状态文件（项目列表、会话归属都在这），按 mtime 缓存"""
-        try:
-            st = CODEX_STATE.stat()
-        except OSError:
-            return {}
-        if self._state_cache is not None and self._state_mtime == st.st_mtime:
+        """桌面端状态：优先读新版 SQLite，旧版 JSON 作为兼容映射"""
+        sqlite_path = self._state_sqlite_path()
+        legacy = self._legacy_state()
+        sig = self._state_signature(sqlite_path)
+        if self._state_cache is not None and self._state_sig == sig:
             return self._state_cache
+
+        state = None
+        if sqlite_path is not None:
+            state = self._read_sqlite_state(sqlite_path, legacy)
+        if state is None:
+            state = legacy
+
+        self._state_cache = state
+        self._state_sig = sig
+        return state
+
+    def _state_sqlite_path(self):
+        best = None
+        for path in CODEX_HOME.glob("state_*.sqlite"):
+            parts = path.stem.split("_")
+            if len(parts) != 2 or not parts[1].isdigit():
+                continue
+            version = int(parts[1])
+            if best is None or version > best[0]:
+                best = (version, path)
+        return best[1] if best else None
+
+    def _legacy_state(self):
         try:
             with open(CODEX_STATE, encoding="utf-8") as f:
-                data = json.load(f)
+                return json.load(f)
+        except OSError:
+            return {}
         except Exception:
-            data = {}
-        self._state_cache = data
-        self._state_mtime = st.st_mtime
-        return data
+            return {}
+
+    def _state_signature(self, sqlite_path):
+        paths = [CODEX_STATE]
+        if sqlite_path is not None:
+            paths.extend(
+                [
+                    sqlite_path,
+                    Path(str(sqlite_path) + "-wal"),
+                    Path(str(sqlite_path) + "-shm"),
+                ]
+            )
+        sig = []
+        for path in paths:
+            try:
+                st = path.stat()
+                sig.append((str(path), st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append((str(path), None, None))
+        return tuple(sig)
+
+    def _read_sqlite_state(self, sqlite_path, legacy):
+        try:
+            con = sqlite3.connect(
+                f"file:{quote(str(sqlite_path))}?mode=ro",
+                uri=True,
+                timeout=2,
+            )
+        except sqlite3.Error:
+            return None
+
+        try:
+            try:
+                project_rows = con.execute(
+                    "select id, name, position from projects "
+                    "order by position asc, id asc"
+                ).fetchall()
+            except sqlite3.Error:
+                return None
+
+            try:
+                root_rows = con.execute(
+                    "select project_id, path from project_roots "
+                    "order by project_id asc, position asc"
+                ).fetchall()
+            except sqlite3.Error:
+                root_rows = []
+
+            try:
+                thread_rows = con.execute(
+                    "select id, project_id from threads "
+                    "where project_id is not null"
+                ).fetchall()
+            except sqlite3.Error:
+                thread_rows = []
+        finally:
+            con.close()
+
+        projects = {}
+        order = []
+        for pid, name, _ in project_rows:
+            projects[pid] = {"id": pid, "name": name, "rootPaths": []}
+            order.append(pid)
+        for pid, path in root_rows:
+            if pid in projects:
+                projects[pid]["rootPaths"].append(path)
+
+        assignments = {}
+        for tid, pid in thread_rows:
+            if pid in projects:
+                assignments[tid] = {"projectId": pid}
+
+        # 旧 JSON 里的线程归属仍是旧项目 ID，需要映射到新版 SQLite 项目 ID。
+        id_map = {}
+        legacy_map = legacy.get("app-server-project-id-by-legacy-project-id-by-host") or {}
+        for host_map in legacy_map.values():
+            if not isinstance(host_map, dict):
+                continue
+            for old_id, new_id in host_map.items():
+                id_map[old_id] = new_id
+        for tid, assignment in (legacy.get("thread-project-assignments") or {}).items():
+            if not isinstance(assignment, dict) or tid in assignments:
+                continue
+            old_id = assignment.get("projectId")
+            new_id = id_map.get(old_id, old_id)
+            if new_id in projects:
+                assignments[tid] = {"projectId": new_id}
+
+        return {
+            "local-projects": projects,
+            "project-order": order,
+            "thread-project-assignments": assignments,
+        }
 
     def _project_map(self, threads):
         """会话 → 项目 id：先看桌面端的归属表，再按 cwd 落在哪个项目根目录下兜底"""
@@ -506,6 +666,22 @@ class Bridge:
                 out[tid] = best[0]
         return out
 
+    def _thread_active(self, row):
+        status = row.get("status")
+        kind = status.get("type") if isinstance(status, dict) else status
+        if isinstance(kind, str) and kind.lower() in ACTIVE_STATUSES:
+            return True
+        path = row.get("path")
+        if not path:
+            return False
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return False
+        if time.time() - mtime > ACTIVE_FILE_LOOKBACK:
+            return False
+        return _session_task_active(path, mtime)
+
     def projects(self, rows=None):
         st = self._state()
         lp = st.get("local-projects") or {}
@@ -518,15 +694,13 @@ class Bridge:
             if not p:
                 continue
             mine = [t for t in threads if pmap.get(t.get("id")) == pid]
-            st_set = {(t.get("status") or {}).get("type") if isinstance(t.get("status"), dict) else t.get("status")
-                      for t in mine}
             out.append({
                 "id": pid,
                 "name": p.get("name") or Path((p.get("rootPaths") or ["?"])[0]).name,
                 "roots": p.get("rootPaths") or [],
                 "count": len(mine),
                 "lastActive": max([t.get("updatedAt") or 0 for t in mine] or [0]),
-                "running": 1 if st_set & {"active", "running"} else 0,
+                "running": sum(1 for t in mine if self._thread_active(t)),
             })
         return out
 
@@ -540,14 +714,13 @@ class Bridge:
                                         "projectId": pmap.get(t.get("id"))})
             g["count"] += 1
             g["lastActive"] = max(g["lastActive"], t.get("updatedAt") or 0)
-            st = (t.get("status") or {}).get("type") if isinstance(t.get("status"), dict) else t.get("status")
-            if st in ("active", "running"):
+            if self._thread_active(t):
                 g["running"] += 1
         return sorted(groups.values(), key=lambda x: -x["lastActive"])
 
-    def home(self, recent=12):
+    def home(self, recent=12, refresh=False):
         """主页：项目 + 最近会话，共用一次 thread/list"""
-        rows = self._threads_cached()
+        rows = self._refresh_threads() if refresh else self._threads_cached()
         return {"projects": self.projects(rows=rows),
                 "recent": self.threads(limit=recent, rows=rows)}
 
@@ -581,6 +754,7 @@ class Bridge:
                 "updatedAt": t.get("updatedAt"),
                 "model": t.get("model"),
                 "status": st.get("type") if isinstance(st, dict) else st,
+                "active": self._thread_active(t),
                 "turns": t.get("turns"),
                 "projectId": pid,
                 "projectless": pid is None,
@@ -637,6 +811,36 @@ class Bridge:
         return {**meta, "turns": turns, "nextCursor": cur, "hasMore": bool(cur),
                 "active": active, "forkedTo": self.forks.get(tid)}
 
+    def models(self):
+        """返回桌面端当前可用的真实模型列表。"""
+        with self._models_lock:
+            if self._models_cache is not None and (time.time() - self._models_at) < 60:
+                return self._models_cache
+        r = self.server.call("model/list", {}, timeout=30)
+        out = []
+        for m in r.get("data") or []:
+            if m.get("hidden"):
+                continue
+            out.append({
+                "id": m.get("model") or m.get("id"),
+                "model": m.get("model") or m.get("id"),
+                "displayName": m.get("displayName") or m.get("id"),
+                "description": m.get("description") or "",
+                "defaultReasoningEffort": m.get("defaultReasoningEffort"),
+                "isDefault": bool(m.get("isDefault")),
+            })
+        with self._models_lock:
+            self._models_cache = out
+            self._models_at = time.time()
+        return out
+
+    def set_model(self, tid, model):
+        """切换会话模型（不发送消息），与桌面端保持一致。"""
+        self.server.call("thread/settings/update",
+                         {"threadId": tid, "model": model}, timeout=30)
+        self.invalidate()
+        return {"ok": True, "threadId": tid, "model": model}
+
     def send(self, tid, text, model=None, allow_fork=True):
         """续跑。若会话被桌面端占用（active writer），自动 fork 一份继续；
         同一个原会话只会有一个副本，再次发送直接进已有副本。"""
@@ -685,6 +889,8 @@ class Bridge:
     def new_thread(self, cwd, text, model=None):
         with self.lock:
             params = {"cwd": cwd, "approvalPolicy": "on-request"}
+            if model:
+                params["model"] = model
             r = self.server.call("thread/start", params, timeout=60)
             tid = (r.get("thread") or {}).get("id") or r.get("threadId")
             tp = {"threadId": tid, "input": [{"type": "text", "text": text}]}
@@ -814,7 +1020,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 return self._json({"ok": True, "mode": BRIDGE.mode})
             if path == "/api/home":
-                return self._json(BRIDGE.home())
+                refresh = (qs.get("refresh") or [""])[0].lower() in ("1", "true", "yes")
+                return self._json(BRIDGE.home(refresh=refresh))
+            if path == "/api/models":
+                return self._json({"data": BRIDGE.models()})
             if path == "/api/projects":
                 return self._json(BRIDGE.projects())
             if path == "/api/workspaces":
@@ -857,6 +1066,12 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/threads/") and path.endswith("/send"):
                 tid = path.split("/")[3]
                 return self._json(BRIDGE.send(tid, body.get("text", ""), body.get("model")))
+            if path.startswith("/api/threads/") and path.endswith("/model"):
+                tid = path.split("/")[3]
+                model = (body.get("model") or "").strip()
+                if not model:
+                    return self._err("model 不能为空", 400)
+                return self._json(BRIDGE.set_model(tid, model))
             if path.startswith("/api/threads/") and path.endswith("/interrupt"):
                 tid = path.split("/")[3]
                 BRIDGE.interrupt(tid, body.get("turnId"))
