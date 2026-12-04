@@ -1,0 +1,880 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+bridge.py — Codex 远程桥：把 app-server 暴露成 HTTP + SSE，供手机浏览器使用
+
+  python3 bridge.py                 # 自动：优先挂已有 daemon，失败则自起 app-server
+  python3 bridge.py --mode proxy    # 强制挂 daemon（桌面 App 在跑时用它）
+  python3 bridge.py --mode stdio    # 自起独立运行时
+  python3 bridge.py --port 8787 --host 0.0.0.0
+
+接口：
+  GET  /                        H5 页面
+  GET  /api/workspaces          工作空间列表
+  GET  /api/threads?cwd=        会话列表
+  GET  /api/threads/<id>        历史（含 turns/items）
+  POST /api/threads             新建会话 {cwd, text}
+  POST /api/threads/<id>/send   续跑 {text}
+  POST /api/threads/<id>/interrupt
+  POST /api/approve             审批 {requestId, decision}
+  GET  /events                  SSE 事件流
+"""
+
+import argparse
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+WEB_DIR = Path(__file__).parent / "web"
+FORKS_FILE = Path(__file__).parent / "forks.json"
+CODEX_HOME = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+CODEX_STATE = CODEX_HOME / ".codex-global-state.json"
+
+DELTA_TEXT = {
+    "item/agentMessage/delta": "delta",
+    "item/reasoning/summaryTextDelta": "delta_reasoning",
+    "item/reasoning/textDelta": "delta_reasoning",
+    "item/plan/delta": "delta_plan",
+}
+OUTPUT_DELTA = {
+    "item/commandExecution/outputDelta": "cmd_output",
+    "item/fileChange/outputDelta": "patch_output",
+}
+
+
+# ---------------------------------------------------------------- codex 定位
+
+def find_codex(explicit=None):
+    if explicit:
+        return explicit
+    for name in ("codex",):
+        p = shutil.which(name)
+        if p:
+            return p
+    candidates = [
+        Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+        Path.home() / ".workbuddy-ai/binaries/node/versions/22.22.2-6/bin/codex",
+        Path("/opt/homebrew/bin/codex"),
+        Path("/usr/local/bin/codex"),
+    ]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    # 扫一遍 workbuddy 的 node 目录
+    base = Path.home() / ".workbuddy-ai/binaries/node/versions"
+    if base.exists():
+        for d in sorted(base.iterdir(), reverse=True):
+            c = d / "bin" / "codex"
+            if c.exists():
+                return str(c)
+    raise SystemExit("找不到 codex 可执行文件，用 --codex 指定路径")
+
+
+# ---------------------------------------------------------------- app-server
+
+class AppServer:
+    def __init__(self, argv, on_event, on_request):
+        self.argv = argv
+        self.on_event = on_event
+        self.on_request = on_request
+        self.proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1, encoding="utf-8", errors="replace",
+        )
+        self._id = 0
+        self._replies = {}
+        self._lock = threading.Lock()
+        self._wlock = threading.Lock()
+        self.alive = True
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._read_err, daemon=True).start()
+
+    def _read_err(self):
+        for line in self.proc.stderr:
+            line = line.strip()
+            if line and ("ERROR" in line or "panic" in line.lower()):
+                print(f"[app-server] {line}", file=sys.stderr, flush=True)
+
+    def _read(self):
+        for line in self.proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if "method" not in msg and "id" in msg:
+                with self._lock:
+                    self._replies[msg["id"]] = msg
+            elif "method" in msg and "id" in msg:
+                self.on_request(msg)
+            elif "method" in msg:
+                self.on_event(msg)
+        self.alive = False
+        self.on_event({"method": "__closed__", "params": {}})
+
+    def _write(self, payload):
+        with self._wlock:
+            self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+
+    def notify(self, method, params=None):
+        p = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            p["params"] = params
+        self._write(p)
+
+    def reply(self, req_id, result):
+        self._write({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def reply_error(self, req_id, message):
+        self._write({"jsonrpc": "2.0", "id": req_id,
+                     "error": {"code": -32601, "message": message}})
+
+    def call(self, method, params=None, timeout=90):
+        self._id += 1
+        rid = self._id
+        p = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            p["params"] = params
+        self._write(p)
+        end = time.time() + timeout
+        while time.time() < end:
+            with self._lock:
+                if rid in self._replies:
+                    m = self._replies.pop(rid)
+                    if "error" in m:
+                        err = m["error"]
+                        raise RuntimeError(err.get("message") if isinstance(err, dict) else str(err))
+                    return m.get("result")
+            if not self.alive:
+                raise RuntimeError("app-server 已退出")
+            time.sleep(0.01)
+        raise TimeoutError(f"{method} 超时")
+
+    def close(self):
+        try:
+            self.proc.terminate()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- 事件扇出
+
+class Hub:
+    def __init__(self):
+        self._subs = []
+        self._lock = threading.Lock()
+
+    def publish(self, ev):
+        with self._lock:
+            subs = list(self._subs)
+        for q in subs:
+            try:
+                q.put_nowait(ev)
+            except queue.Full:
+                pass
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=2000)
+        with self._lock:
+            self._subs.append(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            if q in self._subs:
+                self._subs.remove(q)
+
+
+# ---------------------------------------------------------------- 数据归一化
+
+def text_of(item):
+    if not isinstance(item, dict):
+        return ""
+    if item.get("text"):
+        return item["text"]
+    parts = []
+    for c in item.get("content") or []:
+        if isinstance(c, dict) and c.get("type") == "text":
+            parts.append(c.get("text") or "")
+    return "".join(parts)
+
+
+def images_of(item):
+    if not isinstance(item, dict):
+        return []
+    out = []
+    for content in item.get("content") or []:
+        if not isinstance(content, dict):
+            continue
+        if content.get("type") not in ("image", "input_image", "output_image"):
+            continue
+        value = content.get("image_url") or content.get("url") or content.get("path")
+        if isinstance(value, dict):
+            value = value.get("url")
+        if value:
+            out.append(value)
+    for value in item.get("images") or []:
+        if isinstance(value, str):
+            out.append(value)
+        elif isinstance(value, dict):
+            value = value.get("url") or value.get("image_url")
+            if value:
+                out.append(value)
+    return out
+
+
+def norm_item(item, out_cap=2500):
+    if not isinstance(item, dict):
+        return {"kind": "other", "text": str(item)[:200], "id": None}
+    ty = item.get("type")
+    iid = item.get("id")
+    if ty == "userMessage":
+        return {"kind": "user", "text": text_of(item)[:20000], "id": iid,
+                "images": images_of(item)}
+    if ty == "agentMessage":
+        return {"kind": "assistant", "text": (item.get("text") or "")[:20000], "id": iid,
+                "phase": item.get("phase"), "images": images_of(item)}
+    if ty == "reasoning":
+        sm = item.get("summary")
+        txt = "\n".join(sm) if isinstance(sm, list) else (sm or "")
+        if not txt:
+            txt = text_of(item)
+        return {"kind": "reasoning", "text": txt[:8000], "id": iid}
+    if ty in ("commandExecution", "command_execution", "command"):
+        cmd = item.get("command") or item.get("cmd") or ""
+        if isinstance(cmd, list):
+            cmd = " ".join(str(x) for x in cmd)
+        out = item.get("aggregatedOutput") or item.get("output") or ""
+        cut = len(out) > out_cap
+        return {"kind": "command", "text": str(cmd)[:2000], "id": iid,
+                "output": out[:out_cap],
+                "truncated": cut,
+                "exitCode": item.get("exitCode")}
+    if ty in ("fileChange", "file_change", "patch"):
+        return {"kind": "patch", "text": json.dumps(item.get("changes") or item, ensure_ascii=False)[:3000],
+                "id": iid}
+    if ty == "plan":
+        return {"kind": "plan", "text": text_of(item) or json.dumps(item, ensure_ascii=False)[:500], "id": iid}
+    if ty in ("customToolCall", "custom_tool_call", "toolCall", "tool_call", "mcpToolCall", "webSearch"):
+        name = item.get("name") or item.get("tool") or ty
+        q = item.get("query") or item.get("input") or item.get("text") or ""
+        if isinstance(q, (dict, list)):
+            q = json.dumps(q, ensure_ascii=False)
+        return {"kind": "tool", "name": str(name), "text": str(q)[:200], "id": iid}
+    # 未知类型也当工具调用，别再吐原始 JSON
+    name = item.get("name") or (ty if isinstance(ty, str) else "tool")
+    q = item.get("query") or item.get("input") or ""
+    if isinstance(q, (dict, list)):
+        q = json.dumps(q, ensure_ascii=False)
+    return {"kind": "tool", "name": str(name), "text": str(q)[:200], "id": iid,
+            "images": images_of(item)}
+
+
+class Bridge:
+    def __init__(self, codex, mode="auto"):
+        self.hub = Hub()
+        self.lock = threading.Lock()
+        self.server = None
+        self.mode = mode
+        self.codex = codex
+        self.pending_approvals = {}
+        self._state_cache = None
+        self._state_mtime = None
+        self.forks = self._load_forks()
+
+        # 会话列表缓存：thread/list 的耗时跟 limit 成正比，必须缓存复用
+        self._tcache = None
+        self._tcache_at = 0.0
+        self._tcache_lock = threading.Lock()
+        self._refreshing = False
+        self.TTL = 15.0
+        self.THREAD_LIMIT = 80
+
+        self._boot(mode)
+        threading.Thread(target=self._refresh_threads, daemon=True).start()
+
+    # ---- 会话列表缓存 ----
+    def _refresh_threads(self):
+        try:
+            rows = self._threads(limit=self.THREAD_LIMIT)
+            with self._tcache_lock:
+                self._tcache = rows
+                self._tcache_at = time.time()
+            return rows
+        except Exception:
+            with self._tcache_lock:
+                return self._tcache or []
+        finally:
+            with self._tcache_lock:
+                self._refreshing = False
+
+    def _threads_cached(self):
+        """有缓存就先返回（过期则后台刷新），没有缓存才同步拉"""
+        with self._tcache_lock:
+            have = self._tcache is not None
+            fresh = have and (time.time() - self._tcache_at) < self.TTL
+            stale_copy = self._tcache
+            need_bg = have and not fresh and not self._refreshing
+            if need_bg:
+                self._refreshing = True
+        if fresh:
+            return self._tcache
+        if need_bg:
+            threading.Thread(target=self._refresh_threads, daemon=True).start()
+            return stale_copy
+        if have:
+            return stale_copy
+        return self._refresh_threads()
+
+    def invalidate(self):
+        with self._tcache_lock:
+            self._tcache_at = 0.0
+
+    # ---- fork 记录：同一个原会话只允许存在一个副本 ----
+    def _load_forks(self):
+        try:
+            return json.loads(FORKS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _save_forks(self):
+        try:
+            FORKS_FILE.write_text(json.dumps(self.forks, ensure_ascii=False, indent=1),
+                                  encoding="utf-8")
+        except Exception:
+            pass
+
+    def _alive(self, tid):
+        try:
+            self.server.call("thread/read", {"threadId": tid, "includeTurns": False}, timeout=20)
+            return True
+        except Exception:
+            return False
+
+    def _boot(self, mode):
+        if mode in ("proxy", "auto"):
+            argv = [self.codex, "app-server", "proxy"]
+            srv = AppServer(argv, self._on_event, self._on_request)
+            try:
+                srv.call("initialize", {
+                    "clientInfo": {"name": "bridge", "title": "Codex Bridge", "version": "0.1"},
+                    "capabilities": {"experimentalApi": True}}, timeout=8)
+                srv.notify("initialized")
+                self.server = srv
+                self.mode = "proxy"
+                print("[bridge] 已挂到运行中的 daemon（proxy 模式）", flush=True)
+                return
+            except Exception as e:
+                srv.close()
+                if mode == "proxy":
+                    raise SystemExit(f"挂 daemon 失败：{e}\n先执行 codex app-server daemon start")
+                print(f"[bridge] proxy 不可用（{e}），改用独立运行时", flush=True)
+
+        argv = [self.codex, "app-server", "--stdio"]
+        srv = AppServer(argv, self._on_event, self._on_request)
+        srv.call("initialize", {
+            "clientInfo": {"name": "bridge", "title": "Codex Bridge", "version": "0.1"},
+            "capabilities": {"experimentalApi": True}})
+        srv.notify("initialized")
+        self.server = srv
+        self.mode = "stdio"
+        print("[bridge] 已启动独立 app-server（stdio 模式）", flush=True)
+
+    # ---- 事件翻译 ----
+    def _on_event(self, msg):
+        method = msg.get("method")
+        p = msg.get("params") or {}
+        if method in ("turn/started", "turn/completed", "thread/status/changed"):
+            self.invalidate()
+        if method == "__closed__":
+            self.hub.publish({"t": "closed"})
+            return
+
+        if method in DELTA_TEXT:
+            self.hub.publish({"t": DELTA_TEXT[method],
+                              "itemId": p.get("itemId") or (p.get("item") or {}).get("id"),
+                              "threadId": p.get("threadId"),
+                              "text": p.get("delta") or p.get("text") or ""})
+        elif method in OUTPUT_DELTA:
+            self.hub.publish({"t": OUTPUT_DELTA[method],
+                              "itemId": p.get("itemId") or (p.get("item") or {}).get("id"),
+                              "threadId": p.get("threadId"),
+                              "text": p.get("delta") or p.get("text") or ""})
+        elif method == "item/started":
+            it = norm_item(p.get("item") or {})
+            it["threadId"] = p.get("threadId")
+            self.hub.publish({"t": "item_start", "item": it})
+        elif method == "item/completed":
+            it = norm_item(p.get("item") or {})
+            it["threadId"] = p.get("threadId")
+            self.hub.publish({"t": "item_done", "item": it})
+        elif method == "turn/started":
+            self.hub.publish({"t": "turn_start", "threadId": p.get("threadId"),
+                              "turnId": p.get("turnId")})
+        elif method == "turn/completed":
+            self.hub.publish({"t": "turn_end", "threadId": p.get("threadId"),
+                              "turnId": p.get("turnId"),
+                              "status": (p.get("turn") or {}).get("status") or p.get("status")})
+        elif method == "thread/status/changed":
+            st = p.get("status") or {}
+            self.hub.publish({"t": "status", "threadId": p.get("threadId"),
+                              "status": st.get("type") if isinstance(st, dict) else st})
+        elif method in ("error", "warning", "configWarning"):
+            self.hub.publish({"t": "notice", "level": method,
+                              "message": p.get("message") or p.get("summary") or json.dumps(p, ensure_ascii=False)[:300]})
+        elif method == "thread/tokenUsage/updated":
+            usage = (p.get("tokenUsage") or {}).get("total") or {}
+            self.hub.publish({"t": "usage", "threadId": p.get("threadId"),
+                              "tokens": usage.get("totalTokens")})
+
+    # ---- 服务端请求（审批）----
+    def _on_request(self, msg):
+        method = msg.get("method")
+        p = msg.get("params") or {}
+        rid = msg.get("id")
+        self.pending_approvals[rid] = method
+        self.hub.publish({
+            "t": "approval", "requestId": rid, "kind": method,
+            "command": p.get("command") or p.get("cmd") or "",
+            "cwd": p.get("cwd") or "",
+            "reason": p.get("reason") or "",
+            "raw": json.dumps(p, ensure_ascii=False)[:600],
+        })
+
+    def approve(self, rid, decision):
+        if rid not in self.pending_approvals:
+            return False
+        self.server.reply(rid, {"decision": decision})
+        self.pending_approvals.pop(rid, None)
+        self.hub.publish({"t": "approval_resolved", "requestId": rid, "decision": decision})
+        return True
+
+    # ---- 业务 ----
+    def _state(self):
+        """桌面端状态文件（项目列表、会话归属都在这），按 mtime 缓存"""
+        try:
+            st = CODEX_STATE.stat()
+        except OSError:
+            return {}
+        if self._state_cache is not None and self._state_mtime == st.st_mtime:
+            return self._state_cache
+        try:
+            with open(CODEX_STATE, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        self._state_cache = data
+        self._state_mtime = st.st_mtime
+        return data
+
+    def _project_map(self, threads):
+        """会话 → 项目 id：先看桌面端的归属表，再按 cwd 落在哪个项目根目录下兜底"""
+        st = self._state()
+        projects = st.get("local-projects") or {}
+        assign = st.get("thread-project-assignments") or {}
+        roots = []
+        for pid, p in projects.items():
+            for r in (p.get("rootPaths") or []):
+                roots.append((pid, str(r).rstrip("/")))
+        out = {}
+        for t in threads:
+            tid = t.get("id")
+            a = assign.get(tid) or {}
+            pid = a.get("projectId")
+            if pid in projects:
+                out[tid] = pid
+                continue
+            cwd = str(t.get("cwd") or "").rstrip("/")
+            best = None
+            for pid2, r in roots:
+                if cwd == r or cwd.startswith(r + "/"):
+                    if best is None or len(r) > len(best[1]):
+                        best = (pid2, r)
+            if best:
+                out[tid] = best[0]
+        return out
+
+    def projects(self, rows=None):
+        st = self._state()
+        lp = st.get("local-projects") or {}
+        order = st.get("project-order") or list(lp.keys())
+        threads = rows if rows is not None else self._threads_cached()
+        pmap = self._project_map(threads)
+        out = []
+        for pid in order:
+            p = lp.get(pid)
+            if not p:
+                continue
+            mine = [t for t in threads if pmap.get(t.get("id")) == pid]
+            st_set = {(t.get("status") or {}).get("type") if isinstance(t.get("status"), dict) else t.get("status")
+                      for t in mine}
+            out.append({
+                "id": pid,
+                "name": p.get("name") or Path((p.get("rootPaths") or ["?"])[0]).name,
+                "roots": p.get("rootPaths") or [],
+                "count": len(mine),
+                "lastActive": max([t.get("updatedAt") or 0 for t in mine] or [0]),
+                "running": 1 if st_set & {"active", "running"} else 0,
+            })
+        return out
+
+    def workspaces(self):
+        rows = self._threads_cached()
+        pmap = self._project_map(rows)
+        groups = {}
+        for t in rows:
+            cwd = t.get("cwd") or "?"
+            g = groups.setdefault(cwd, {"cwd": cwd, "count": 0, "lastActive": 0, "running": 0,
+                                        "projectId": pmap.get(t.get("id"))})
+            g["count"] += 1
+            g["lastActive"] = max(g["lastActive"], t.get("updatedAt") or 0)
+            st = (t.get("status") or {}).get("type") if isinstance(t.get("status"), dict) else t.get("status")
+            if st in ("active", "running"):
+                g["running"] += 1
+        return sorted(groups.values(), key=lambda x: -x["lastActive"])
+
+    def home(self, recent=12):
+        """主页：项目 + 最近会话，共用一次 thread/list"""
+        rows = self._threads_cached()
+        return {"projects": self.projects(rows=rows),
+                "recent": self.threads(limit=recent, rows=rows)}
+
+    def _threads(self, limit=50, cwd=None):
+        params = {"limit": limit, "sortKey": "updated_at"}
+        if cwd:
+            params["cwd"] = cwd
+        r = self.server.call("thread/list", params, timeout=30)
+        return r.get("data") or r.get("threads") or []
+
+    def threads(self, cwd=None, limit=80, project_id=None, rows=None):
+        try:
+            limit = max(1, min(int(limit), 300))
+        except (TypeError, ValueError):
+            limit = 80
+        rows = rows if rows is not None else self._threads_cached()
+        pmap = self._project_map(rows)
+        out = []
+        for t in rows:
+            pid = pmap.get(t.get("id"))
+            if cwd and not str(t.get("cwd") or "").startswith(cwd):
+                continue
+            if project_id and pid != project_id:
+                continue
+            st = t.get("status")
+            out.append({
+                "id": t.get("id"),
+                "cwd": t.get("cwd"),
+                "name": t.get("name") or t.get("preview") or "(未命名)",
+                "preview": t.get("preview"),
+                "updatedAt": t.get("updatedAt"),
+                "model": t.get("model"),
+                "status": st.get("type") if isinstance(st, dict) else st,
+                "turns": t.get("turns"),
+                "projectId": pid,
+                "projectless": pid is None,
+            })
+        return out[:limit]
+
+    def history(self, tid, limit=3, cursor=None, view="full"):
+        """分页读历史：默认取最近 limit 轮；cursor 用于继续往前翻"""
+        meta = {"id": tid}
+        try:
+            r = self.server.call("thread/read", {"threadId": tid, "includeTurns": False}, timeout=40)
+            th = r.get("thread") or {}
+            meta.update({
+                "cwd": th.get("cwd"),
+                "name": th.get("name"),
+                "model": th.get("model"),
+                "path": th.get("path"),
+                "status": (th.get("status") or {}).get("type") if isinstance(th.get("status"), dict) else None,
+            })
+        except Exception as e:
+            meta["metaError"] = str(e)
+
+        params = {"threadId": tid, "limit": max(1, min(limit, 20)), "sortDirection": "desc"}
+        if view:
+            params["itemsView"] = view
+        if cursor:
+            params["cursor"] = cursor
+        r = self.server.call("thread/turns/list", params, timeout=90)
+        rows = r.get("data") or []
+
+        mtime = 0.0
+        try:
+            mtime = os.path.getmtime(meta.get("path") or "")
+        except (OSError, TypeError):
+            pass
+        recent = (time.time() - mtime) < 120 if mtime else False
+
+        turns = []
+        ordered = list(reversed(rows))
+        for idx, t in enumerate(ordered):
+            is_last = (idx == len(ordered) - 1)
+            # 跑着的时候 status 会误报 interrupted，completedAt 为空才是真信号
+            live = is_last and t.get("completedAt") is None and recent
+            turns.append({
+                "id": t.get("id"),
+                "status": t.get("status"),
+                "durationMs": t.get("durationMs"),
+                "completedAt": t.get("completedAt"),
+                "live": live,
+                "items": [norm_item(i) for i in (t.get("items") or [])],
+            })
+        cur = r.get("nextCursor")
+        active = any(x["live"] for x in turns)
+        return {**meta, "turns": turns, "nextCursor": cur, "hasMore": bool(cur),
+                "active": active, "forkedTo": self.forks.get(tid)}
+
+    def send(self, tid, text, model=None, allow_fork=True):
+        """续跑。若会话被桌面端占用（active writer），自动 fork 一份继续；
+        同一个原会话只会有一个副本，再次发送直接进已有副本。"""
+        with self.lock:
+            forked_from = None
+            reused = False
+            try:
+                self.server.call("thread/resume", {"threadId": tid}, timeout=60)
+            except RuntimeError as e:
+                msg = str(e)
+                if "active writer" not in msg:
+                    raise
+                if not allow_fork:
+                    raise RuntimeError("该会话正被 Codex 桌面端打开着，请先关掉那个会话窗口再试")
+
+                existing = self.forks.get(tid)
+                reused_ok = False
+                if existing:
+                    try:
+                        # 副本本身没被占用，resume 就能加载进当前运行时
+                        self.server.call("thread/resume", {"threadId": existing}, timeout=60)
+                        forked_from, tid, reused, reused_ok = tid, existing, True, True
+                        self.hub.publish({"t": "forked", "from": forked_from, "to": tid, "reused": True})
+                    except Exception:
+                        reused_ok = False
+
+                if not reused_ok:
+                    r = self.server.call("thread/fork", {"threadId": tid}, timeout=60)
+                    new_tid = (r.get("thread") or {}).get("id") or r.get("threadId")
+                    if not new_tid:
+                        raise RuntimeError("会话被桌面端占用，且创建副本失败")
+                    forked_from, tid = tid, new_tid
+                    self.forks[forked_from] = tid
+                    self._save_forks()
+                    self.hub.publish({"t": "forked", "from": forked_from, "to": tid, "reused": False})
+
+            params = {"threadId": tid, "input": [{"type": "text", "text": text}]}
+            if model:
+                params["model"] = model
+            res = self.server.call("turn/start", params, timeout=60)
+            self.invalidate()
+            turn = res.get("turn") if isinstance(res, dict) else None
+            return {"threadId": tid, "forkedFrom": forked_from, "reused": reused,
+                    "turnId": (turn or {}).get("id")}
+
+    def new_thread(self, cwd, text, model=None):
+        with self.lock:
+            params = {"cwd": cwd, "approvalPolicy": "on-request"}
+            r = self.server.call("thread/start", params, timeout=60)
+            tid = (r.get("thread") or {}).get("id") or r.get("threadId")
+            tp = {"threadId": tid, "input": [{"type": "text", "text": text}]}
+            if model:
+                tp["model"] = model
+            self.server.call("turn/start", tp, timeout=60)
+            self.invalidate()
+            return {"threadId": tid}
+
+    def interrupt(self, tid, turn_id=None):
+        if not turn_id:
+            try:
+                r = self.server.call(
+                    "thread/turns/list",
+                    {"threadId": tid, "limit": 1, "sortDirection": "desc"},
+                    timeout=30,
+                )
+                rows = r.get("data") or []
+                if rows:
+                    turn_id = rows[0].get("id")
+            except Exception:
+                pass
+        params = {"threadId": tid}
+        if turn_id:
+            params["turnId"] = turn_id
+        self.server.call("turn/interrupt", params, timeout=30)
+
+
+# ---------------------------------------------------------------- HTTP
+
+BRIDGE = None
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        if "/events" in (args[0] if args else ""):
+            return
+        sys.stderr.write(f"[http] {fmt % args}\n")
+
+    # ---- 工具 ----
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _err(self, msg, code=400):
+        self._json({"error": str(msg)}, code)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode())
+        except Exception:
+            return {}
+
+    def _file(self, path, ctype):
+        p = WEB_DIR / path
+        if not p.exists():
+            self._err("not found", 404)
+            return
+        data = p.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    # ---- 路由 ----
+    def do_GET(self):
+        u = urlparse(self.path)
+        path, qs = u.path, parse_qs(u.query)
+        try:
+            if path in ("/", "/index.html"):
+                return self._file("index.html", "text/html; charset=utf-8")
+            if path == "/events":
+                return self._sse()
+            if path == "/api/health":
+                return self._json({"ok": True, "mode": BRIDGE.mode})
+            if path == "/api/home":
+                return self._json(BRIDGE.home())
+            if path == "/api/projects":
+                return self._json(BRIDGE.projects())
+            if path == "/api/workspaces":
+                return self._json(BRIDGE.workspaces())
+            if path == "/api/threads":
+                return self._json(BRIDGE.threads(cwd=(qs.get("cwd") or [None])[0],
+                                                 limit=(qs.get("limit") or [80])[0],
+                                                 project_id=(qs.get("projectId") or [None])[0]))
+            if path.startswith("/api/threads/"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) != 3:
+                    return self._err("not found", 404)
+                tid = parts[2]
+                try:
+                    limit = int((qs.get("limit") or ["3"])[0])
+                except ValueError:
+                    limit = 3
+                view = (qs.get("view") or ["full"])[0]
+                cur_raw = (qs.get("cursor") or [None])[0]
+                cur = None
+                if cur_raw:
+                    try:
+                        cur = json.loads(cur_raw)
+                    except Exception:
+                        cur = cur_raw
+                return self._json(BRIDGE.history(tid, limit, cur, view))
+            return self._err("not found", 404)
+        except Exception as e:
+            return self._err(e, 500)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        body = self._body()
+        try:
+            if path == "/api/threads":
+                return self._json(BRIDGE.new_thread(body.get("cwd"), body.get("text", ""),
+                                                    body.get("model")))
+            if path.startswith("/api/threads/") and path.endswith("/send"):
+                tid = path.split("/")[3]
+                return self._json(BRIDGE.send(tid, body.get("text", ""), body.get("model")))
+            if path.startswith("/api/threads/") and path.endswith("/interrupt"):
+                tid = path.split("/")[3]
+                BRIDGE.interrupt(tid, body.get("turnId"))
+                return self._json({"ok": True})
+            if path == "/api/approve":
+                ok = BRIDGE.approve(body.get("requestId"), body.get("decision", "accept"))
+                return self._json({"ok": ok})
+            return self._err("not found", 404)
+        except Exception as e:
+            return self._err(e, 500)
+
+    # ---- SSE ----
+    def _sse(self):
+        q = BRIDGE.hub.subscribe()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    ev = q.get(timeout=15)
+                    data = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode()
+                except queue.Empty:
+                    data = b": ping\n\n"
+                self.wfile.write(data)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            BRIDGE.hub.unsubscribe(q)
+
+
+def main():
+    global BRIDGE
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8787)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--mode", choices=["auto", "proxy", "stdio"], default="auto")
+    ap.add_argument("--codex")
+    a = ap.parse_args()
+
+    codex = find_codex(a.codex)
+    print(f"[bridge] codex = {codex}", flush=True)
+    BRIDGE = Bridge(codex, a.mode)
+
+    httpd = ThreadingHTTPServer((a.host, a.port), Handler)
+    httpd.daemon_threads = True
+    print(f"\n  打开 http://{a.host}:{a.port}  (手机访问把 host 换成这台机的局域网/Tailscale IP)")
+    print(f"  模式: {BRIDGE.mode}   Ctrl-C 退出\n", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[bridge] 退出")
+    finally:
+        if BRIDGE.server:
+            BRIDGE.server.close()
+
+
+if __name__ == "__main__":
+    main()
