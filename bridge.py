@@ -655,8 +655,10 @@ class Bridge:
         out = {}
         for t in threads:
             tid = t.get("id")
-            a = assign.get(tid) or {}
-            pid = a.get("projectId")
+            pid = t.get("projectId")
+            if pid not in projects:
+                a = assign.get(tid) or {}
+                pid = a.get("projectId")
             if pid in projects:
                 out[tid] = pid
                 continue
@@ -917,11 +919,14 @@ class Bridge:
             return {"threadId": tid, "forkedFrom": forked_from, "reused": reused,
                     "turnId": (turn or {}).get("id")}
 
-    def new_thread(self, cwd, text, model=None):
+    def new_thread(self, cwd, text, model=None, project_id=None):
         with self.lock:
+            cwd = os.path.expanduser(cwd) if cwd else str(Path.home())
             params = {"cwd": cwd, "approvalPolicy": "on-request"}
             if model:
                 params["model"] = model
+            if project_id:
+                params["projectId"] = project_id
             r = self.server.call("thread/start", params, timeout=60)
             tid = (r.get("thread") or {}).get("id") or r.get("threadId")
             tp = {"threadId": tid, "input": [{"type": "text", "text": text}]}
@@ -1131,7 +1136,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/threads":
                 return self._json(BRIDGE.new_thread(body.get("cwd"), body.get("text", ""),
-                                                    body.get("model")))
+                                                    body.get("model"),
+                                                    body.get("projectId") or body.get("project_id")))
             if path.startswith("/api/threads/") and path.endswith("/send"):
                 tid = path.split("/")[3]
                 return self._json(BRIDGE.send(tid, body.get("text", ""), body.get("model")))
