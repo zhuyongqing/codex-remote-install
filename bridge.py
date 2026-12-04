@@ -21,6 +21,7 @@ bridge.py — Codex 远程桥：把 app-server 暴露成 HTTP + SSE，供手机�
 """
 
 import argparse
+import hmac
 import json
 import os
 import queue
@@ -715,6 +716,29 @@ class Bridge:
 # ---------------------------------------------------------------- HTTP
 
 BRIDGE = None
+AUTH_TOKEN = None
+
+
+def load_token(explicit=None, token_file=None):
+    if explicit:
+        return explicit.strip()
+    if token_file:
+        try:
+            return Path(token_file).read_text(encoding="utf-8").strip()
+        except OSError as error:
+            raise SystemExit(f"无法读取 token 文件 {token_file}: {error}")
+    return (os.environ.get("CODEX_REMOTE_TOKEN") or "").strip() or None
+
+
+def authorized(header, token):
+    if not token:
+        return True
+    if not header:
+        return False
+    scheme, _, value = header.partition(" ")
+    if scheme.lower() != "bearer":
+        return False
+    return hmac.compare_digest(value.strip(), token)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -726,17 +750,33 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write(f"[http] {fmt % args}\n")
 
     # ---- 工具 ----
-    def _json(self, obj, code=200):
+    def _json(self, obj, code=200, headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
     def _err(self, msg, code=400):
         self._json({"error": str(msg)}, code)
+
+    def _check_auth(self):
+        if authorized(self.headers.get("Authorization"), AUTH_TOKEN):
+            return True
+        self.close_connection = True
+        self._json(
+            {"error": "unauthorized"},
+            401,
+            {
+                "WWW-Authenticate": 'Bearer realm="codex-remote"',
+                "Connection": "close",
+            },
+        )
+        return False
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -762,6 +802,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 路由 ----
     def do_GET(self):
+        if not self._check_auth():
+            return
         u = urlparse(self.path)
         path, qs = u.path, parse_qs(u.query)
         try:
@@ -804,6 +846,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(e, 500)
 
     def do_POST(self):
+        if not self._check_auth():
+            return
         path = urlparse(self.path).path
         body = self._body()
         try:
@@ -851,14 +895,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global BRIDGE
+    global AUTH_TOKEN, BRIDGE
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8787)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--mode", choices=["auto", "proxy", "stdio"], default="auto")
     ap.add_argument("--codex")
+    ap.add_argument("--token")
+    ap.add_argument("--token-file")
     a = ap.parse_args()
 
+    AUTH_TOKEN = load_token(a.token, a.token_file)
     codex = find_codex(a.codex)
     print(f"[bridge] codex = {codex}", flush=True)
     BRIDGE = Bridge(codex, a.mode)
@@ -866,6 +913,7 @@ def main():
     httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     httpd.daemon_threads = True
     print(f"\n  打开 http://{a.host}:{a.port}  (手机访问把 host 换成这台机的局域网/Tailscale IP)")
+    print(f"  鉴权: {'Bearer token' if AUTH_TOKEN else '未启用'}")
     print(f"  模式: {BRIDGE.mode}   Ctrl-C 退出\n", flush=True)
     try:
         httpd.serve_forever()

@@ -17,6 +17,50 @@ INSTALL_DIR="${CODEX_REMOTE_HOME:-$HOME/Library/Application Support/CodexRemote}
 LOG_DIR="$HOME/Library/Logs/CodexRemote"
 LABEL="com.codexremote.bridge"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+FUNNEL="${CODEX_REMOTE_FUNNEL:-0}"
+
+usage() {
+  cat <<'EOF'
+用法: install.sh [--funnel|--no-funnel] [--port 8787]
+
+  --funnel     通过 Tailscale Funnel 暴露到公网，手机无需安装 Tailscale
+               缺少 Tailscale 时尝试用 Homebrew 自动安装
+  --no-funnel  只使用局域网地址（默认）
+  --port PORT  bridge 监听端口，默认 8787
+
+也可以设置环境变量 CODEX_REMOTE_FUNNEL=1 启用 Funnel。
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --funnel)
+      FUNNEL=1
+      ;;
+    --no-funnel)
+      FUNNEL=0
+      ;;
+    --port)
+      PORT="${2:?--port 需要参数}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "未知参数: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+case "$FUNNEL" in
+  1|true|TRUE|yes|YES|on|ON) FUNNEL=1 ;;
+  *) FUNNEL=0 ;;
+esac
 
 PYTHON="$(command -v python3 || true)"
 if [[ -z "$PYTHON" ]]; then
@@ -38,6 +82,17 @@ fi
 
 mkdir -p "$INSTALL_DIR/tools" "$LOG_DIR" "$HOME/Library/LaunchAgents"
 
+TOKEN_FILE="$INSTALL_DIR/pair-token"
+if [[ ! -s "$TOKEN_FILE" ]]; then
+  (umask 077; "$PYTHON" -c 'import secrets; print(secrets.token_urlsafe(32))' > "$TOKEN_FILE")
+fi
+chmod 600 "$TOKEN_FILE" 2>/dev/null || true
+TOKEN="$(tr -d '\n' < "$TOKEN_FILE")"
+if [[ -z "$TOKEN" ]]; then
+  echo "无法生成访问令牌。" >&2
+  exit 1
+fi
+
 echo "==> 下载 Codex Remote bridge"
 curl -fsSL "$RAW_BASE/bridge.py" -o "$INSTALL_DIR/bridge.py.tmp"
 mv "$INSTALL_DIR/bridge.py.tmp" "$INSTALL_DIR/bridge.py"
@@ -55,6 +110,15 @@ fi
 curl -fsSL "$RAW_BASE/tools/segno.LICENSE.txt" \
   -o "$INSTALL_DIR/tools/segno.LICENSE.txt" 2>/dev/null || true
 
+if curl -fsSL "$RAW_BASE/tools/setup_funnel.sh" \
+     -o "$INSTALL_DIR/tools/setup_funnel.sh.tmp"; then
+  mv "$INSTALL_DIR/tools/setup_funnel.sh.tmp" "$INSTALL_DIR/tools/setup_funnel.sh"
+  chmod +x "$INSTALL_DIR/tools/setup_funnel.sh"
+else
+  rm -f "$INSTALL_DIR/tools/setup_funnel.sh.tmp"
+  echo "警告：Tailscale Funnel 辅助脚本下载失败。" >&2
+fi
+
 echo "==> 写入 LaunchAgent"
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -71,6 +135,8 @@ cat > "$PLIST" <<EOF
     <string>$HOST</string>
     <string>--port</string>
     <string>$PORT</string>
+    <string>--token-file</string>
+    <string>$TOKEN_FILE</string>
 $CODEX_ARG
   </array>
   <key>WorkingDirectory</key>
@@ -95,7 +161,8 @@ fi
 echo "==> 等待 bridge 启动"
 READY=0
 for _ in $(seq 1 30); do
-  if curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
+  if curl -fsS -H "Authorization: Bearer $TOKEN" \
+       "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
     READY=1
     break
   fi
@@ -112,36 +179,70 @@ if [[ -z "$LAN_IP" ]]; then
   LAN_IP="127.0.0.1"
 fi
 
+LAN_URL="http://$LAN_IP:$PORT"
+FUNNEL_URL=""
+if [[ "$FUNNEL" -eq 1 ]]; then
+  echo "==> 配置 Tailscale Funnel"
+  if FUNNEL_URL="$(bash "$INSTALL_DIR/tools/setup_funnel.sh" enable --port "$PORT")"; then
+    FUNNEL_URL="$(printf '%s\n' "$FUNNEL_URL" | tail -n 1)"
+    if [[ -z "$FUNNEL_URL" ]]; then
+      echo "没有获取到 Funnel 公网地址，继续使用局域网地址。" >&2
+    else
+      echo "公网地址: $FUNNEL_URL"
+    fi
+  else
+    FUNNEL_URL=""
+    echo "Tailscale Funnel 配置失败，继续使用局域网地址。" >&2
+  fi
+fi
+
+PAIR_URL="$LAN_URL"
+if [[ -n "$FUNNEL_URL" ]]; then
+  PAIR_URL="$FUNNEL_URL"
+fi
+
 echo "==> 生成配对二维码"
 cd "$INSTALL_DIR"
 QR_SHOWN=0
-if python3 tools/make_pair_qr.py \
-     --url "http://$LAN_IP:$PORT" \
+if "$PYTHON" tools/make_pair_qr.py \
+     --url "$PAIR_URL" \
      --port "$PORT" \
-     --name "$(hostname -s)"; then
+     --name "$(hostname -s)" \
+     --token-file "$TOKEN_FILE"; then
   QR_SHOWN=1
 else
   echo "终端二维码生成失败。"
-  echo "请在 App 里选择手动连接：http://$LAN_IP:$PORT"
+  echo "请在 App 里选择手动连接：$PAIR_URL"
 fi
 
 if [[ "$QR_SHOWN" -eq 1 ]]; then
   QR_STATUS="  二维码:   已在上方终端显示"
-  PAIR_HINT="在 iPhone 上打开 Codex Remote → 添加电脑 → 扫描二维码。"
+  if [[ -n "$FUNNEL_URL" ]]; then
+    PAIR_HINT="手机无需安装 Tailscale；在 Codex Remote 里扫码即可。"
+  else
+    PAIR_HINT="在 iPhone 上打开 Codex Remote → 添加电脑 → 扫描二维码。"
+  fi
 else
   QR_STATUS="  二维码:   未生成"
   PAIR_HINT="在 iPhone 上打开 Codex Remote → 添加电脑 → 手动输入上面的服务地址。"
 fi
 
+if [[ -n "$FUNNEL_URL" ]]; then
+  ADDRESS_BLOCK="  公网地址: $FUNNEL_URL
+  局域网地址: $LAN_URL"
+  SECURITY_HINT="Tailscale Funnel 已开启，bridge 使用 Bearer token 鉴权。二维码包含访问令牌，请勿分享。"
+else
+  ADDRESS_BLOCK="  服务地址: $LAN_URL"
+  SECURITY_HINT="bridge 使用 Bearer token 鉴权。若手机在外网且不想装 Tailscale，可重跑安装并加 --funnel。"
+fi
+
 cat <<EOF
 
 Codex Remote 已安装并启动
-  服务地址: http://$LAN_IP:$PORT
+$ADDRESS_BLOCK
 $QR_STATUS
   日志:     $LOG_DIR/bridge.log
 
 $PAIR_HINT
-如果手机和 Mac 不在同一网络，可把地址换成 Tailscale IP。
-
-安全提示：bridge 当前没有鉴权，请只在可信局域网或 Tailscale 内使用。
+$SECURITY_HINT
 EOF

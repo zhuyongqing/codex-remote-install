@@ -44,13 +44,21 @@ def main():
     parser.add_argument("--port", default="8787")
     parser.add_argument("--name")
     parser.add_argument("--token")
+    parser.add_argument("--token-file")
     args = parser.parse_args()
 
     hostname = args.name or host_name()
     base_url = args.url or f"http://{local_ipv4()}:{args.port}"
+    token = args.token
+    if not token and args.token_file:
+        try:
+            token = Path(args.token_file).read_text(encoding="utf-8").strip()
+        except OSError as error:
+            print(f"无法读取 token 文件 {args.token_file}: {error}", file=sys.stderr)
+            return 1
     query = {"url": base_url, "name": hostname}
-    if args.token:
-        query["token"] = args.token
+    if token:
+        query["token"] = token
     payload = "codexremote://pair?" + urlencode(query)
 
     print()
@@ -75,7 +83,7 @@ def main():
 
     print()
     print("用 iPhone 上的 Codex Remote 扫描上方二维码。")
-    if args.token:
+    if token:
         print("二维码包含本次配对的访问令牌，请勿分享给他人。")
     else:
         print("二维码只包含连接地址和电脑名称，不包含长期密钥。")
