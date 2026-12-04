@@ -1,0 +1,2 @@
+# Vendored Segno runtime. The user-level gitignore excludes *.zip globally.
+!tools/segno.zip

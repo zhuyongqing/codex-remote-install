@@ -42,8 +42,18 @@ echo "==> 下载 Codex Remote bridge"
 curl -fsSL "$RAW_BASE/bridge.py" -o "$INSTALL_DIR/bridge.py.tmp"
 mv "$INSTALL_DIR/bridge.py.tmp" "$INSTALL_DIR/bridge.py"
 
-curl -fsSL "$RAW_BASE/tools/make_pair_qr.swift" -o "$INSTALL_DIR/tools/make_pair_qr.swift.tmp"
-mv "$INSTALL_DIR/tools/make_pair_qr.swift.tmp" "$INSTALL_DIR/tools/make_pair_qr.swift"
+curl -fsSL "$RAW_BASE/tools/make_pair_qr.py" -o "$INSTALL_DIR/tools/make_pair_qr.py.tmp"
+mv "$INSTALL_DIR/tools/make_pair_qr.py.tmp" "$INSTALL_DIR/tools/make_pair_qr.py"
+
+if curl -fsSL "$RAW_BASE/tools/segno.zip" -o "$INSTALL_DIR/tools/segno.zip.tmp"; then
+  mv "$INSTALL_DIR/tools/segno.zip.tmp" "$INSTALL_DIR/tools/segno.zip"
+else
+  rm -f "$INSTALL_DIR/tools/segno.zip.tmp"
+  echo "警告：内置二维码生成器下载失败，仍可手动输入服务地址。" >&2
+fi
+
+curl -fsSL "$RAW_BASE/tools/segno.LICENSE.txt" \
+  -o "$INSTALL_DIR/tools/segno.LICENSE.txt" 2>/dev/null || true
 
 echo "==> 写入 LaunchAgent"
 cat > "$PLIST" <<EOF
@@ -104,20 +114,19 @@ fi
 
 echo "==> 生成配对二维码"
 cd "$INSTALL_DIR"
-if command -v swift >/dev/null 2>&1 && \
-   swift tools/make_pair_qr.swift \
+QR_SHOWN=0
+if python3 tools/make_pair_qr.py \
      --url "http://$LAN_IP:$PORT" \
      --port "$PORT" \
-     --name "$(hostname -s)" \
-     --no-open; then
-  open "$INSTALL_DIR/pair-qr.png" 2>/dev/null || true
+     --name "$(hostname -s)"; then
+  QR_SHOWN=1
 else
-  echo "未找到 swift 或二维码生成失败，跳过二维码。"
+  echo "终端二维码生成失败。"
   echo "请在 App 里选择手动连接：http://$LAN_IP:$PORT"
 fi
 
-if [[ -f "$INSTALL_DIR/pair-qr.png" ]]; then
-  QR_STATUS="  二维码:   $INSTALL_DIR/pair-qr.png"
+if [[ "$QR_SHOWN" -eq 1 ]]; then
+  QR_STATUS="  二维码:   已在上方终端显示"
   PAIR_HINT="在 iPhone 上打开 Codex Remote → 添加电脑 → 扫描二维码。"
 else
   QR_STATUS="  二维码:   未生成"

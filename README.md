@@ -7,7 +7,9 @@
 - `install.sh`：Mac 安装器
 - `uninstall.sh`：卸载器
 - `bridge.py`：Codex HTTP + SSE bridge
-- `tools/make_pair_qr.swift`：配对二维码生成器
+- `tools/make_pair_qr.py`：终端二维码生成器
+- `tools/segno.zip`：随工具打包的 Segno 1.6.6（纯 Python，无第三方依赖）
+- `tools/segno.LICENSE.txt`：Segno 的 BSD 3-Clause 许可证
 
 ## 发布前修改
 
@@ -46,4 +48,7 @@ CODEX_REMOTE_HOME=/tmp/codexremote-install-test bash uninstall.sh
 - macOS
 - Python 3
 - Codex CLI（安装器会优先使用当前 PATH 中的 `codex`，否则使用 ChatGPT.app 内置路径）
-- Swift（仅用于生成二维码；没有时安装器会提示在 App 里手动输入地址）
+
+终端二维码由随工具打包的 Segno 生成，不需要安装 `qrencode` 或其他第三方
+Python 包；`segno.zip` 需与 `make_pair_qr.py` 放在同一目录。二维码生成失败时
+仍可在 App 里手动输入服务地址。
