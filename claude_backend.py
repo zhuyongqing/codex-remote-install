@@ -77,6 +77,8 @@ def _clean_text(value, limit=TITLE_LIMIT):
     if not isinstance(value, str):
         return ""
     text = re.sub(r"\s+", " ", value).strip()
+    # 去掉 [Image #1] 这类附件引用前缀，它们不是真正的文本提问。
+    text = re.sub(r"^(?:\[\s*Image\s*#\d+\s*\]\s*)+", "", text, flags=re.IGNORECASE)
     if text.startswith("<") and ">" in text:
         # 跳过 <local-command-stdout> 之类系统注入
         stripped = re.sub(r"<[^>]+>", " ", text).strip()
@@ -254,6 +256,8 @@ class ClaudeBackend:
                     if event.get("sessionId"):
                         session_id = event.get("sessionId")
                     if event.get("type") == "user" and not event.get("isSidechain"):
+                        if event.get("isMeta"):
+                            continue
                         content = (event.get("message") or {}).get("content")
                         text = _clean_text(_content_text(content))
                         if text and not title:
@@ -475,6 +479,8 @@ class ClaudeBackend:
                     ts = _parse_ts(event.get("timestamp"))
 
                     if typ == "user":
+                        if event.get("isMeta"):
+                            continue
                         content = (event.get("message") or {}).get("content")
                         texts = []
                         results = []
