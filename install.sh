@@ -230,10 +230,10 @@ fi
 if [[ -n "$FUNNEL_URL" ]]; then
   ADDRESS_BLOCK="  公网地址: $FUNNEL_URL
   局域网地址: $LAN_URL"
-  SECURITY_HINT="Tailscale Funnel 已开启，bridge 使用 Bearer token 鉴权。二维码包含访问令牌，请勿分享。"
+  SECURITY_HINT="Tailscale Funnel 已开启，bridge 使用 Bearer token 鉴权。二维码和下面的访问令牌都包含凭证，请勿分享。"
 else
   ADDRESS_BLOCK="  服务地址: $LAN_URL"
-  SECURITY_HINT="bridge 使用 Bearer token 鉴权。若手机在外网且不想装 Tailscale，可重跑安装并加 --funnel。"
+  SECURITY_HINT="bridge 使用 Bearer token 鉴权。手动连接时必须填写下面的访问令牌；二维码配对会自动带上。请勿分享。"
 fi
 
 cat <<EOF
@@ -242,6 +242,9 @@ Codex Remote 已安装并启动
 $ADDRESS_BLOCK
 $QR_STATUS
   日志:     $LOG_DIR/bridge.log
+
+  访问令牌: $TOKEN
+  令牌文件: $TOKEN_FILE
 
 $PAIR_HINT
 $SECURITY_HINT

@@ -66,6 +66,9 @@ def main():
     print("────────────────────────────────────────")
     print(f"电脑: {hostname}")
     print(f"地址: {base_url}")
+    if token:
+        print(f"令牌: {token}")
+        print("      手动连接时填写上面的令牌；扫码配对会自动带上。请勿分享。")
     print()
 
     if segno is None:
