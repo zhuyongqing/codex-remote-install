@@ -18,17 +18,20 @@ LOG_DIR="$HOME/Library/Logs/CodexRemote"
 LABEL="com.codexremote.bridge"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 FUNNEL="${CODEX_REMOTE_FUNNEL:-0}"
+CLAUDE_MODE="${CODEX_REMOTE_CLAUDE:-auto}"
 
 usage() {
   cat <<'EOF'
-用法: install.sh [--funnel|--no-funnel] [--port 8787]
+用法: install.sh [--funnel|--no-funnel] [--claude|--no-claude] [--port 8787]
 
-  --funnel     通过 Tailscale Funnel 暴露到公网，手机无需安装 Tailscale
-               缺少 Tailscale 时尝试用 Homebrew 自动安装
-  --no-funnel  只使用局域网地址（默认）
-  --port PORT  bridge 监听端口，默认 8787
+  --funnel      通过 Tailscale Funnel 暴露到公网，手机无需安装 Tailscale
+  --no-funnel   只使用局域网地址（默认）
+  --claude      同时启用 Claude Code 后端（会安装 Agent SDK，约 200MB）
+  --no-claude   只启用 Codex 后端
+  --port PORT   bridge 监听端口，默认 8787
 
-也可以设置环境变量 CODEX_REMOTE_FUNNEL=1 启用 Funnel。
+默认自动检测：找到 claude 命令时启用 Claude Code 后端。
+也可以设置 CODEX_REMOTE_FUNNEL=1 / CODEX_REMOTE_CLAUDE=1 启用。
 EOF
 }
 
@@ -39,6 +42,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-funnel)
       FUNNEL=0
+      ;;
+    --claude)
+      CLAUDE_MODE=1
+      ;;
+    --no-claude)
+      CLAUDE_MODE=0
       ;;
     --port)
       PORT="${2:?--port 需要参数}"
@@ -97,6 +106,9 @@ echo "==> 下载 Codex Remote bridge"
 curl -fsSL "$RAW_BASE/bridge.py" -o "$INSTALL_DIR/bridge.py.tmp"
 mv "$INSTALL_DIR/bridge.py.tmp" "$INSTALL_DIR/bridge.py"
 
+curl -fsSL "$RAW_BASE/claude_backend.py" -o "$INSTALL_DIR/claude_backend.py.tmp"
+mv "$INSTALL_DIR/claude_backend.py.tmp" "$INSTALL_DIR/claude_backend.py"
+
 curl -fsSL "$RAW_BASE/tools/make_pair_qr.py" -o "$INSTALL_DIR/tools/make_pair_qr.py.tmp"
 mv "$INSTALL_DIR/tools/make_pair_qr.py.tmp" "$INSTALL_DIR/tools/make_pair_qr.py"
 
@@ -119,6 +131,47 @@ else
   echo "警告：Tailscale Funnel 辅助脚本下载失败。" >&2
 fi
 
+echo "==> 检查 Claude Code 后端"
+CLAUDE_BIN="$(command -v claude || true)"
+WANT_CLAUDE=0
+case "$CLAUDE_MODE" in
+  1|true|TRUE|yes|YES|on|ON) WANT_CLAUDE=1 ;;
+  0|false|FALSE|no|NO|off|OFF) WANT_CLAUDE=0 ;;
+  *) if [[ -n "$CLAUDE_BIN" ]]; then WANT_CLAUDE=1; fi ;;
+esac
+
+PYTHON_BIN="$PYTHON"
+CLAUDE_ARG=""
+if [[ "$WANT_CLAUDE" -eq 1 ]]; then
+  VENV="$INSTALL_DIR/claude-venv"
+  if [[ ! -x "$VENV/bin/python" ]]; then
+    "$PYTHON" -m venv "$VENV" >/dev/null 2>&1 || true
+  fi
+  if [[ ! -x "$VENV/bin/python" ]]; then
+    echo "警告：无法创建 Claude SDK 虚拟环境，只启用 Codex。" >&2
+  else
+    if ! "$VENV/bin/python" -c 'import claude_agent_sdk' >/dev/null 2>&1; then
+      echo "==> 安装 Claude Agent SDK（首次约 200MB，请稍候）"
+      "$VENV/bin/pip" install --only-binary=:all: claude-agent-sdk >/dev/null 2>&1 || true
+    fi
+    if "$VENV/bin/python" -c 'import claude_agent_sdk' >/dev/null 2>&1; then
+      PYTHON_BIN="$VENV/bin/python"
+      CLAUDE_ARG="    <string>--claude</string>"
+      if [[ -n "$CLAUDE_BIN" ]]; then
+        CLAUDE_ARG="$CLAUDE_ARG
+    <string>--claude-bin</string>
+    <string>$CLAUDE_BIN</string>"
+      fi
+      echo "    Claude Code: ${CLAUDE_BIN:-SDK bundled CLI}"
+    else
+      echo "警告：Claude Agent SDK 安装失败，只启用 Codex。" >&2
+      echo "      可稍后手动运行：$VENV/bin/pip install claude-agent-sdk" >&2
+    fi
+  fi
+else
+  echo "    Claude Code: 未启用（--claude 可开启）"
+fi
+
 echo "==> 写入 LaunchAgent"
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -129,7 +182,7 @@ cat > "$PLIST" <<EOF
   <string>$LABEL</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$PYTHON</string>
+    <string>$PYTHON_BIN</string>
     <string>$INSTALL_DIR/bridge.py</string>
     <string>--host</string>
     <string>$HOST</string>
@@ -138,6 +191,7 @@ cat > "$PLIST" <<EOF
     <string>--token-file</string>
     <string>$TOKEN_FILE</string>
 $CODEX_ARG
+$CLAUDE_ARG
   </array>
   <key>WorkingDirectory</key>
   <string>$INSTALL_DIR</string>

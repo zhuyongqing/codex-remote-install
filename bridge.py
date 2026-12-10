@@ -8,8 +8,13 @@ bridge.py — Codex 远程桥：把 app-server 暴露成 HTTP + SSE，供手机�
   python3 bridge.py --mode stdio    # 自起独立运行时
   python3 bridge.py --port 8787 --host 0.0.0.0
 
+多智能体：
+  所有 /api/* 请求可带 ?agent=codex|claude；/api/agents 返回可用后端。
+  同一个端口、同一个 token 同时服务 Codex app-server 和 Claude Code。
+
 接口：
   GET  /                        H5 页面
+  GET  /api/agents              可用智能体
   GET  /api/workspaces          工作空间列表
   GET  /api/threads?cwd=        会话列表
   GET  /api/threads/<id>        历史（含 turns/items）
@@ -34,7 +39,7 @@ import time
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs, quote
+from urllib.parse import urlparse, parse_qs, quote, unquote
 
 WEB_DIR = Path(__file__).parent / "web"
 FORKS_FILE = Path(__file__).parent / "forks.json"
@@ -199,6 +204,68 @@ class Hub:
                 self._subs.remove(q)
 
 
+# ---------------------------------------------------------------- 多智能体命名空间
+
+AGENT_NAMES = ("codex", "claude")
+ID_KEYS = {
+    "id", "threadId", "turnId", "itemId", "requestId",
+    "projectId", "projectID", "from", "to", "forkedTo",
+}
+
+
+def ns_id(agent, value):
+    if not isinstance(value, str) or not value:
+        return value
+    prefix = agent + ":"
+    if value.startswith(prefix):
+        return value
+    return prefix + value
+
+
+def strip_ns(value):
+    if isinstance(value, str) and ":" in value:
+        head, _, rest = value.partition(":")
+        if head in AGENT_NAMES and rest:
+            return rest
+    return value
+
+
+def namespace_payload(agent, value):
+    """给返回给 App 的 ID 加 agent 前缀，避免 Codex/Claude 的 UUID 撞车。"""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if key in ID_KEYS and isinstance(item, str):
+                out[key] = ns_id(agent, item)
+            elif key in ("nextCursor", "raw"):
+                out[key] = item
+            else:
+                out[key] = namespace_payload(agent, item)
+        return out
+    if isinstance(value, list):
+        return [namespace_payload(agent, item) for item in value]
+    return value
+
+
+class TaggedHub:
+    """每个后端把自己的事件打上 agent 标签并统一前缀，汇入共享 Hub。"""
+
+    def __init__(self, agent, hub):
+        self.agent = agent
+        self.hub = hub
+
+    def publish(self, ev):
+        ev = dict(ev)
+        ev["agent"] = self.agent
+        for key in ("threadId", "turnId", "itemId", "requestId", "from", "to"):
+            if ev.get(key) is not None:
+                ev[key] = ns_id(self.agent, ev[key])
+        item = ev.get("item")
+        if isinstance(item, dict):
+            ev["item"] = namespace_payload(self.agent, item)
+        self.hub.publish(ev)
+
+
 # ---------------------------------------------------------------- 数据归一化
 
 def text_of(item):
@@ -327,8 +394,9 @@ ACTIVE_FILE_LOOKBACK = 1800.0
 
 
 class Bridge:
-    def __init__(self, codex, mode="auto"):
-        self.hub = Hub()
+    def __init__(self, codex, mode="auto", hub=None, agent="codex"):
+        self.agent = agent
+        self.hub = TaggedHub(agent, hub or Hub())
         self.lock = threading.Lock()
         self.server = None
         self.mode = mode
@@ -958,7 +1026,10 @@ class Bridge:
 # ---------------------------------------------------------------- HTTP
 
 BRIDGE = None
+AGENTS = {}
+EVENTS = Hub()
 AUTH_TOKEN = None
+AGENT_VERSIONS = {}
 
 
 def load_token(explicit=None, token_file=None):
@@ -1029,6 +1100,31 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _agent_name(self, qs):
+        name = (qs.get("agent") or ["codex"])[0]
+        if name not in AGENT_NAMES:
+            raise ValueError(f"未知智能体: {name}")
+        return name
+
+    def _agent(self, qs):
+        name = self._agent_name(qs)
+        backend = AGENTS.get(name)
+        if backend is None:
+            raise ValueError(f"{name} 后端未启用")
+        return name, backend
+
+    def _agents_payload(self):
+        out = []
+        for name in AGENT_NAMES:
+            backend = AGENTS.get(name)
+            out.append({
+                "id": name,
+                "name": "Claude Code" if name == "claude" else "Codex",
+                "available": backend is not None,
+                "version": AGENT_VERSIONS.get(name, ""),
+            })
+        return {"data": out}
+
     def _file(self, path, ctype):
         p = WEB_DIR / path
         if not p.exists():
@@ -1042,11 +1138,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _image(self, raw_path):
+    def _image(self, raw_path, backend=None):
         if not raw_path:
             return self._err("path 不能为空", 400)
         path = os.path.realpath(os.path.expanduser(raw_path))
-        if not BRIDGE.image_allowed(path):
+        checker = getattr(backend, "image_allowed", None) or (
+            BRIDGE.image_allowed if BRIDGE else None
+        )
+        if checker is None or not checker(path):
             return self._err("不允许访问该路径", 403)
 
         types = {
@@ -1088,29 +1187,46 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/", "/index.html"):
                 return self._file("index.html", "text/html; charset=utf-8")
             if path == "/events":
-                return self._sse()
+                return self._sse(qs)
+            if path == "/api/agents":
+                return self._json(self._agents_payload())
             if path == "/api/health":
-                return self._json({"ok": True, "mode": BRIDGE.mode})
+                codex_backend = AGENTS.get("codex")
+                mode = getattr(codex_backend, "mode", "claude" if AGENTS else "none")
+                return self._json({
+                    "ok": True,
+                    "mode": mode,
+                    "agents": self._agents_payload()["data"],
+                })
+
+            agent, backend = self._agent(qs)
+
             if path == "/api/home":
                 refresh = (qs.get("refresh") or [""])[0].lower() in ("1", "true", "yes")
-                return self._json(BRIDGE.home(refresh=refresh))
+                return self._json(namespace_payload(agent, backend.home(refresh=refresh)))
             if path == "/api/models":
-                return self._json({"data": BRIDGE.models()})
+                return self._json({"data": backend.models()})
             if path == "/api/image":
-                return self._image((qs.get("path") or [""])[0])
+                return self._image((qs.get("path") or [""])[0], backend)
             if path == "/api/projects":
-                return self._json(BRIDGE.projects())
+                return self._json(namespace_payload(agent, backend.projects()))
             if path == "/api/workspaces":
-                return self._json(BRIDGE.workspaces())
+                return self._json(namespace_payload(agent, backend.workspaces()))
             if path == "/api/threads":
-                return self._json(BRIDGE.threads(cwd=(qs.get("cwd") or [None])[0],
-                                                 limit=(qs.get("limit") or [80])[0],
-                                                 project_id=(qs.get("projectId") or [None])[0]))
+                project_id = (qs.get("projectId") or [None])[0]
+                if project_id:
+                    project_id = strip_ns(project_id)
+                data = backend.threads(
+                    cwd=(qs.get("cwd") or [None])[0],
+                    limit=(qs.get("limit") or [80])[0],
+                    project_id=project_id,
+                )
+                return self._json(namespace_payload(agent, data))
             if path.startswith("/api/threads/"):
                 parts = [p for p in path.split("/") if p]
                 if len(parts) != 3:
                     return self._err("not found", 404)
-                tid = parts[2]
+                tid = strip_ns(unquote(parts[2]))
                 try:
                     limit = int((qs.get("limit") or ["3"])[0])
                 except ValueError:
@@ -1123,7 +1239,7 @@ class Handler(BaseHTTPRequestHandler):
                         cur = json.loads(cur_raw)
                     except Exception:
                         cur = cur_raw
-                return self._json(BRIDGE.history(tid, limit, cur, view))
+                return self._json(namespace_payload(agent, backend.history(tid, limit, cur, view)))
             return self._err("not found", 404)
         except Exception as e:
             return self._err(e, 500)
@@ -1131,36 +1247,50 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._check_auth():
             return
-        path = urlparse(self.path).path
+        u = urlparse(self.path)
+        path, qs = u.path, parse_qs(u.query)
         body = self._body()
         try:
+            agent, backend = self._agent(qs)
+
             if path == "/api/threads":
-                return self._json(BRIDGE.new_thread(body.get("cwd"), body.get("text", ""),
-                                                    body.get("model"),
-                                                    body.get("projectId") or body.get("project_id")))
+                project_id = body.get("projectId") or body.get("project_id")
+                if project_id:
+                    project_id = strip_ns(project_id)
+                data = backend.new_thread(
+                    body.get("cwd"),
+                    body.get("text", ""),
+                    body.get("model"),
+                    project_id,
+                )
+                return self._json(namespace_payload(agent, data))
             if path.startswith("/api/threads/") and path.endswith("/send"):
-                tid = path.split("/")[3]
-                return self._json(BRIDGE.send(tid, body.get("text", ""), body.get("model")))
+                tid = strip_ns(unquote(path.split("/")[3]))
+                data = backend.send(tid, body.get("text", ""), body.get("model"))
+                return self._json(namespace_payload(agent, data))
             if path.startswith("/api/threads/") and path.endswith("/model"):
-                tid = path.split("/")[3]
+                tid = strip_ns(unquote(path.split("/")[3]))
                 model = (body.get("model") or "").strip()
                 if not model:
                     return self._err("model 不能为空", 400)
-                return self._json(BRIDGE.set_model(tid, model))
+                return self._json(backend.set_model(tid, model))
             if path.startswith("/api/threads/") and path.endswith("/interrupt"):
-                tid = path.split("/")[3]
-                BRIDGE.interrupt(tid, body.get("turnId"))
+                tid = strip_ns(unquote(path.split("/")[3]))
+                backend.interrupt(tid, body.get("turnId"))
                 return self._json({"ok": True})
             if path == "/api/approve":
-                ok = BRIDGE.approve(body.get("requestId"), body.get("decision", "accept"))
+                request_id = strip_ns(body.get("requestId"))
+                ok = backend.approve(request_id, body.get("decision", "accept"))
                 return self._json({"ok": ok})
             return self._err("not found", 404)
         except Exception as e:
             return self._err(e, 500)
 
     # ---- SSE ----
-    def _sse(self):
-        q = BRIDGE.hub.subscribe()
+    def _sse(self, qs=None):
+        qs = qs or {}
+        agent_filter = (qs.get("agent") or [None])[0]
+        q = EVENTS.subscribe()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1173,6 +1303,8 @@ class Handler(BaseHTTPRequestHandler):
             while True:
                 try:
                     ev = q.get(timeout=15)
+                    if agent_filter and ev.get("agent") != agent_filter:
+                        continue
                     data = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode()
                 except queue.Empty:
                     data = b": ping\n\n"
@@ -1181,37 +1313,82 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
-            BRIDGE.hub.unsubscribe(q)
+            EVENTS.unsubscribe(q)
 
 
 def main():
-    global AUTH_TOKEN, BRIDGE
+    global AUTH_TOKEN, BRIDGE, EVENTS
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8787)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--mode", choices=["auto", "proxy", "stdio"], default="auto")
     ap.add_argument("--codex")
+    ap.add_argument("--claude", action="store_true", help="启用 Claude Code 后端")
+    ap.add_argument("--no-claude", action="store_true", help="不启用 Claude Code 后端")
+    ap.add_argument("--claude-bin", help="Claude Code CLI 路径")
     ap.add_argument("--token")
     ap.add_argument("--token-file")
     a = ap.parse_args()
 
     AUTH_TOKEN = load_token(a.token, a.token_file)
-    codex = find_codex(a.codex)
-    print(f"[bridge] codex = {codex}", flush=True)
-    BRIDGE = Bridge(codex, a.mode)
+    EVENTS = Hub()
+
+    try:
+        codex = find_codex(a.codex)
+    except SystemExit:
+        codex = None
+    if codex:
+        try:
+            BRIDGE = Bridge(codex, a.mode, hub=EVENTS, agent="codex")
+            AGENTS["codex"] = BRIDGE
+            AGENT_VERSIONS["codex"] = "codex"
+            print(f"[bridge] codex = {codex}", flush=True)
+        except Exception as error:
+            print(f"[bridge] Codex 后端启动失败: {error}", flush=True)
+            BRIDGE = None
+    else:
+        print("[bridge] 未找到 codex，跳过 Codex 后端", flush=True)
+
+    claude_bin = a.claude_bin or shutil.which("claude")
+    use_claude = not a.no_claude and bool(a.claude or claude_bin)
+    if use_claude:
+        try:
+            from claude_backend import ClaudeBackend
+
+            claude_backend = ClaudeBackend(hub=EVENTS, cli_path=claude_bin)
+            AGENTS["claude"] = claude_backend
+            AGENT_VERSIONS["claude"] = claude_backend.version
+            print(f"[bridge] claude = {claude_bin or 'bundled SDK CLI'}", flush=True)
+        except Exception as error:
+            print(f"[bridge] Claude Code 后端不可用: {error}", flush=True)
+            print("[bridge] 安装: python3 -m pip install claude-agent-sdk", flush=True)
+
+    if not AGENTS:
+        raise SystemExit("没有可用的智能体后端")
 
     httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     httpd.daemon_threads = True
     print(f"\n  打开 http://{a.host}:{a.port}  (手机访问把 host 换成这台机的局域网/Tailscale IP)")
     print(f"  鉴权: {'Bearer token' if AUTH_TOKEN else '未启用'}")
-    print(f"  模式: {BRIDGE.mode}   Ctrl-C 退出\n", flush=True)
+    enabled = ", ".join(
+        name + (("/" + AGENT_VERSIONS[name]) if AGENT_VERSIONS.get(name) else "")
+        for name in AGENTS
+    )
+    print(f"  智能体: {enabled}")
+    print("  Ctrl-C 退出\n", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[bridge] 退出")
     finally:
-        if BRIDGE.server:
+        if BRIDGE and BRIDGE.server:
             BRIDGE.server.close()
+        claude_backend = AGENTS.get("claude")
+        if claude_backend is not None:
+            try:
+                claude_backend.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

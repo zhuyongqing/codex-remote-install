@@ -6,7 +6,8 @@
 
 - `install.sh`：Mac 安装器
 - `uninstall.sh`：卸载器
-- `bridge.py`：Codex HTTP + SSE bridge
+- `bridge.py`：Codex / Claude Code HTTP + SSE bridge
+- `claude_backend.py`：Claude Code 后端适配
 - `tools/make_pair_qr.py`：终端二维码生成器
 - `tools/setup_funnel.sh`：Tailscale Funnel 开启/关闭/状态工具
 - `tools/segno.zip`：随工具打包的 Segno 1.6.6（纯 Python，无第三方依赖）
@@ -29,7 +30,25 @@ curl -fsSL https://raw.githubusercontent.com/zhuyongqing/codex-remote-install/ma
 
 同时把 iOS 的 `CodexRemote/Services/AppConfig.swift` 改成同一个地址。
 
-### Tailscale Funnel（手机不装 Tailscale）
+#### 同时接入 Claude Code
+
+安装器默认在检测到 `claude` 命令时启用 Claude Code 后端，会在
+`~/Library/Application Support/CodexRemote/claude-venv` 创建虚拟环境并安装
+`claude-agent-sdk`（首次约 200MB）。也可以显式开启/关闭：
+
+```bash
+# 同时启用 Codex 和 Claude Code
+curl -fsSL https://raw.githubusercontent.com/zhuyongqing/codex-remote-install/main/install.sh | bash -s -- --claude
+
+# 只要 Codex
+curl -fsSL https://raw.githubusercontent.com/zhuyongqing/codex-remote-install/main/install.sh | bash -s -- --no-claude
+```
+
+启用后，App 侧边栏顶部会出现 `Codex / Claude Code` 切换；两者共用同一个端口、同一个
+token 和同一台电脑。Claude Code 使用你 Mac 上已有的登录态；如果 LaunchAgent 无法访问
+Keychain，可在 plist 中设置 `ANTHROPIC_API_KEY`，或使用 `claude setup-token`。
+
+## Tailscale Funnel（手机不装 Tailscale）
 
 先确保 Tailscale 已登录，并在 Tailscale 管理后台为 tailnet 开启 Funnel。然后：
 
